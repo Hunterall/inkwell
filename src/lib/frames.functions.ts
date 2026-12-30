@@ -12,6 +12,15 @@ interface ImageGenConfig {
   description: string;
   style: string;
   provider?: ImageProvider;
+  sketchMode?: boolean;
+  framing?: string;
+  movement?: string;
+  focalLength?: string;
+  pollinationsApiKey?: string;
+  pollinationsModel?: string;
+  cloudflareAccountId?: string;
+  cloudflareApiToken?: string;
+  cloudflareModel?: string;
 }
 
 function envKeyFor(provider: ImageProvider): string {
@@ -67,14 +76,21 @@ export const generateFrameImage = createServerFn({ method: "POST" })
     const userSettings = await loadUserAiSettings(context.userId);
     const provider = data.provider ?? userSettings.imageProvider ?? "pollinations";
 
-    const prompt = `Cinematic storyboard frame, ${data.style || "moody film still"}. Scene: ${data.heading}. ${data.description}. Wide 16:9 composition, film lighting, no text, no captions, no watermarks.`;
+    const shotDetails = [data.framing, data.movement, data.focalLength].filter(Boolean).join(", ");
+    const prompt = data.sketchMode
+      ? `Black and white hand-drawn pencil and ink storyboard sketch on clean white paper, rough film production storyboard panel. ${shotDetails ? `Camera: ${shotDetails}. ` : ""}Scene: ${data.heading}. Action: ${data.description}. Expressive charcoal and graphite linework, clear character silhouettes, subtle directional motion arrows if action/camera moves, 16:9 widescreen composition, no text, no captions, no watermarks.`
+      : `Cinematic storyboard frame, ${data.style || "moody film still"}. ${shotDetails ? `Camera: ${shotDetails}. ` : ""}Scene: ${data.heading}. ${data.description}. Wide 16:9 composition, film lighting, no text, no captions, no watermarks.`;
 
     let imageUrl = "";
 
     if (provider === "pollinations") {
       // Pollinations AI URL Generator (Fast, flexible, works with optional API key)
-      const model = userSettings.imagePollinationsModel?.trim() || "flux";
+      const model =
+        data.pollinationsModel?.trim() ||
+        userSettings.imagePollinationsModel?.trim() ||
+        "flux";
       const apiKey = (
+        data.pollinationsApiKey?.trim() ||
         userSettings.imagePollinationsApiKey?.trim() ||
         envKeyFor("pollinations")
       ).trim();
@@ -119,11 +135,13 @@ export const generateFrameImage = createServerFn({ method: "POST" })
     } else if (provider === "cloudflare") {
       // Cloudflare Workers AI Image Generation
       const accountId = (
+        data.cloudflareAccountId?.trim() ||
         userSettings.imageCloudflareAccountId?.trim() ||
         process.env["CLOUDFLARE_ACCOUNT_ID"] ||
         ""
       ).trim();
       const apiToken = (
+        data.cloudflareApiToken?.trim() ||
         userSettings.imageCloudflareApiToken?.trim() ||
         envKeyFor("cloudflare")
       ).trim();
@@ -140,6 +158,7 @@ export const generateFrameImage = createServerFn({ method: "POST" })
       }
 
       const cfModel =
+        data.cloudflareModel?.trim() ||
         userSettings.imageCloudflareModel?.trim() ||
         "@cf/black-forest-labs/flux-1-schnell";
 

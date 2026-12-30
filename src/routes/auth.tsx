@@ -5,6 +5,7 @@ import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
   signInWithPopup,
+  sendPasswordResetEmail,
   GoogleAuthProvider,
   onAuthStateChanged,
 } from "firebase/auth";
@@ -84,6 +85,17 @@ function AuthPage() {
         );
         return;
       }
+      if (err.code === "auth/invalid-credential" || err.code === "auth/wrong-password" || err.code === "auth/user-not-found") {
+        toast.error(
+          "Invalid email or password. If you signed up with Google, click 'Continue with Google' above, or use 'Forgot password?'.",
+          { duration: 7000 },
+        );
+        return;
+      }
+      if (err.code === "auth/email-already-in-use") {
+        toast.error("An account with this email already exists. Try signing in or using 'Continue with Google'.");
+        return;
+      }
       if (err.code === "auth/unauthorized-domain") {
         const domain = typeof window !== "undefined" ? window.location.hostname : "your Vercel domain";
         toast.error(
@@ -108,6 +120,17 @@ function AuthPage() {
         await signInWithEmailAndPassword(auth, email, password);
       }
     } catch (err: any) {
+      if (err.code === "auth/invalid-credential" || err.code === "auth/wrong-password" || err.code === "auth/user-not-found") {
+        toast.error(
+          "Invalid email or password. If you signed up with Google, click 'Continue with Google' above, or use 'Forgot password?'.",
+          { duration: 7000 },
+        );
+        return;
+      }
+      if (err.code === "auth/email-already-in-use") {
+        toast.error("An account with this email already exists. Try signing in or using 'Continue with Google'.");
+        return;
+      }
       if (err.code === "auth/unauthorized-domain") {
         const domain = typeof window !== "undefined" ? window.location.hostname : "your Vercel domain";
         toast.error(
@@ -117,6 +140,22 @@ function AuthPage() {
         return;
       }
       toast.error(err.message || "Authentication failed.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleForgotPassword() {
+    if (!email.trim()) {
+      toast.error("Enter your email address first to reset your password.");
+      return;
+    }
+    setBusy(true);
+    try {
+      await sendPasswordResetEmail(auth, email.trim());
+      toast.success(`Password reset email sent to ${email.trim()}!`);
+    } catch (err: any) {
+      toast.error(err.message || "Failed to send password reset email.");
     } finally {
       setBusy(false);
     }
@@ -180,7 +219,19 @@ function AuthPage() {
             />
           </div>
           <div className="space-y-1.5">
-            <Label htmlFor="pw">Password</Label>
+            <div className="flex items-center justify-between">
+              <Label htmlFor="pw">Password</Label>
+              {mode === "in" && (
+                <button
+                  type="button"
+                  onClick={handleForgotPassword}
+                  disabled={isWorking}
+                  className="text-xs text-muted-foreground hover:text-foreground underline-offset-4 hover:underline"
+                >
+                  Forgot password?
+                </button>
+              )}
+            </div>
             <Input
               id="pw"
               type="password"

@@ -27,6 +27,9 @@ import {
   Maximize2,
   Focus,
   Copy,
+  LayoutGrid,
+  List,
+  Pencil,
 } from "lucide-react";
 import { jsPDF } from "jspdf";
 import {
@@ -38,6 +41,7 @@ import {
   addDoc,
   doc,
   updateDoc,
+  deleteDoc,
   serverTimestamp,
 } from "firebase/firestore";
 import { db, auth } from "@/integrations/firebase/client";
@@ -80,6 +84,9 @@ import {
   FRAMING_OPTIONS,
   CAMERA_ANGLE_OPTIONS,
   CAMERA_MOVEMENT_OPTIONS,
+  getShortFramingCode,
+  getShortMovementCode,
+  formatShotCode,
 } from "./data";
 import { getAiSettings } from "@/lib/settings";
 import type { Story } from "@/routes/_authenticated/stories_.$id";
@@ -265,6 +272,18 @@ export function BoardTab({ story }: { story: Story }) {
   const [busy, setBusy] = useState(false);
   const [painting, setPainting] = useState<Record<string, boolean>>({});
   const [editingFrameId, setEditingFrameId] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [sketchMode, setSketchMode] = useState(true);
+  const [addShotTarget, setAddShotTarget] = useState<{
+    sceneNumber?: number;
+    sceneTitle: string;
+    heading: string;
+  } | null>(null);
+  const [newShotDesc, setNewShotDesc] = useState("");
+  const [newShotFraming, setNewShotFraming] = useState("Medium Shot (MS)");
+  const [newShotMovement, setNewShotMovement] = useState("Static");
+  const [newShotFocal, setNewShotFocal] = useState("35mm");
+  const [addingShot, setAddingShot] = useState(false);
 
   // Real-world location scouting state
   const [scoutingLocations, setScoutingLocations] = useState(false);
@@ -502,13 +521,23 @@ export function BoardTab({ story }: { story: Story }) {
     setPainting((p) => ({ ...p, [f.id]: true }));
     try {
       const weatherModifier = f.lighting ? `${f.lighting} lighting` : "";
+      const aiSettings = getAiSettings();
       const res = await genImage({
         data: {
           frameId: f.id,
           heading: f.heading,
           description: `${f.description}. ${weatherModifier}`.trim(),
           style: `${story.genre} ${story.style}`.trim(),
-          provider: getAiSettings().imageProvider,
+          provider: aiSettings.imageProvider,
+          sketchMode,
+          ...(f.framing ? { framing: f.framing } : {}),
+          ...(f.movement ? { movement: f.movement } : {}),
+          ...(f.focal_length ? { focalLength: f.focal_length } : {}),
+          ...(aiSettings.imagePollinationsApiKey ? { pollinationsApiKey: aiSettings.imagePollinationsApiKey } : {}),
+          ...(aiSettings.imagePollinationsModel ? { pollinationsModel: aiSettings.imagePollinationsModel } : {}),
+          ...(aiSettings.imageCloudflareAccountId ? { cloudflareAccountId: aiSettings.imageCloudflareAccountId } : {}),
+          ...(aiSettings.imageCloudflareApiToken ? { cloudflareApiToken: aiSettings.imageCloudflareApiToken } : {}),
+          ...(aiSettings.imageCloudflareModel ? { cloudflareModel: aiSettings.imageCloudflareModel } : {}),
         },
       });
       if (res?.image_url) {
@@ -521,6 +550,99 @@ export function BoardTab({ story }: { story: Story }) {
       setPainting((p) => ({ ...p, [f.id]: false }));
     }
   }
+
+  async function drawEmptyFrames(targetFrames: Frame[]) {
+    const empty = targetFrames.filter((f) => !f.image_url && !painting[f.id]);
+    if (!empty.length) return;
+    await Promise.allSettled(empty.map((f) => paint(f)));
+  }
+
+  async function handleAddShotSubmit() {
+    if (!addShotTarget || !newShotDesc.trim()) {
+      toast.error("Describe the shot action first.");
+      return;
+    }
+    setAddingShot(true);
+    try {
+      const uid = auth.currentUser?.uid || "";
+      const sameSceneFrames = frames.filter((f) =>
+        typeof addShotTarget.sceneNumber === "number"
+          ? f.scene_number === addShotTarget.sceneNumber
+          : (f.scene_title || f.heading) === addShotTarget.sceneTitle,
+      );
+      const nextShotNum =
+        sameSceneFrames.reduce((max, f) => Math.max(max, f.shot_number ?? 0), 0) + 1 ||
+        sameSceneFrames.length + 1;
+
+      await addDoc(collection(db, "frames"), {
+        userId: uid,
+        storyId: story.id,
+        position: frames.length,
+        heading: addShotTarget.heading,
+        scene_title: addShotTarget.sceneTitle,
+        scene_number: addShotTarget.sceneNumber,
+        shot_number: nextShotNum,
+        description: newShotDesc.trim(),
+        image_url: null,
+        lighting: "day",
+        framing: newShotFraming,
+        movement: newShotMovement,
+        focal_length: newShotFocal.trim() || "35mm",
+        camera_angle: "Eye-Level",
+        createdAt: serverTimestamp(),
+      });
+      qc.invalidateQueries({ queryKey: ["frames", story.id] });
+      toast.success("Added shot to scene!");
+      setAddShotTarget(null);
+      setNewShotDesc("");
+    } catch (e) {
+      toast.error((e as Error).message || "Failed to add shot.");
+    } finally {
+      setAddingShot(false);
+    }
+  }
+
+  async function deleteFrame(id: string) {
+    try {
+      await deleteDoc(doc(db, "frames", id));
+      qc.invalidateQueries({ queryKey: ["frames", story.id] });
+      toast.success("Shot removed");
+    } catch {
+      toast.error("Failed to remove shot");
+    }
+  }
+
+  // Group frames by scene for Shot List & Storyboard Grid
+  const sceneGroups = (() => {
+    const groups: {
+      key: string;
+      sceneNumber?: number;
+      title: string;
+      heading: string;
+      frames: Frame[];
+    }[] = [];
+    const map = new Map<string, number>();
+
+    frames.forEach((f) => {
+      const hasSceneNum = typeof f.scene_number === "number";
+      const title = (f.scene_title || f.heading || "Untitled Scene").trim();
+      const key = hasSceneNum ? `sc-${f.scene_number}` : `title-${title.toLowerCase()}`;
+      const existingIdx = map.get(key);
+      if (existingIdx !== undefined) {
+        groups[existingIdx]!.frames.push(f);
+      } else {
+        map.set(key, groups.length);
+        groups.push({
+          key,
+          ...(typeof f.scene_number === "number" ? { sceneNumber: f.scene_number } : {}),
+          title,
+          heading: f.heading || title,
+          frames: [f],
+        });
+      }
+    });
+    return groups;
+  })();
 
   async function runScoutPlaces() {
     const text = (story.script.trim() || fullText(chapters)).trim();
@@ -669,16 +791,81 @@ export function BoardTab({ story }: { story: Story }) {
           </Button>
           <Button
             variant="secondary"
-            disabled={!frames.length}
-            onClick={() => frames.forEach((f) => !f.image_url && paint(f))}
+            disabled={!frames.length || frames.every((f) => !!f.image_url)}
+            onClick={() => drawEmptyFrames(frames)}
           >
-            <ImageIcon className="mr-2 h-4 w-4" />
-            Illustrate all
+            <Pencil className="mr-2 h-4 w-4" />
+            Draw {frames.filter((f) => !f.image_url).length || ""} empty frames
           </Button>
           <Button variant="outline" onClick={() => exportDeck(story, bible, frames)}>
             <FileDown className="mr-2 h-4 w-4" />
             Export pitch deck (PDF)
           </Button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {sceneGroups.length > 1 && (
+            <Select
+              onValueChange={(val) => {
+                document.getElementById(`scene-group-${val}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }}
+            >
+              <SelectTrigger className="h-8 w-[180px] text-xs">
+                <SelectValue placeholder="Go to scene…" />
+              </SelectTrigger>
+              <SelectContent>
+                {sceneGroups.map((g, idx) => (
+                  <SelectItem key={g.key} value={g.key}>
+                    {g.sceneNumber ? `Sc ${g.sceneNumber}` : `Sc ${idx + 1}`} — {g.title}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          )}
+
+          <div className="inline-flex rounded-md border bg-background p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setSketchMode(true)}
+              className={`px-2.5 py-1 rounded-sm flex items-center gap-1 transition-colors ${
+                sketchMode ? "bg-sepia text-white font-medium" : "text-muted-foreground hover:text-foreground"
+              }`}
+              title="Monochrome pencil/ink storyboard sketch style"
+            >
+              <Pencil className="h-3 w-3" /> Sketch
+            </button>
+            <button
+              type="button"
+              onClick={() => setSketchMode(false)}
+              className={`px-2.5 py-1 rounded-sm flex items-center gap-1 transition-colors ${
+                !sketchMode ? "bg-sepia text-white font-medium" : "text-muted-foreground hover:text-foreground"
+              }`}
+              title="Cinematic film still style"
+            >
+              <ImageIcon className="h-3 w-3" /> Still
+            </button>
+          </div>
+
+          <div className="inline-flex rounded-md border bg-background p-0.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setViewMode("list")}
+              className={`px-2.5 py-1 rounded-sm flex items-center gap-1 transition-colors ${
+                viewMode === "list" ? "bg-muted text-foreground font-medium" : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <List className="h-3.5 w-3.5" /> List
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("grid")}
+              className={`px-2.5 py-1 rounded-sm flex items-center gap-1 transition-colors ${
+                viewMode === "grid" ? "bg-muted text-foreground font-medium" : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              <LayoutGrid className="h-3.5 w-3.5" /> Grid
+            </button>
+          </div>
         </div>
       </div>
 
@@ -775,61 +962,241 @@ export function BoardTab({ story }: { story: Story }) {
         </p>
       )}
 
-      {/* Frame cards */}
-      <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-        {frames.map((f, i) => {
-          const isEditing = editingFrameId === f.id;
+      {/* Scene-Grouped Shots & Storyboard */}
+      <div className="space-y-8">
+        {sceneGroups.map((group, groupIdx) => {
+          const emptyCount = group.frames.filter((f) => !f.image_url).length;
+          const totalCount = group.frames.length;
+          const isGroupDrawing = group.frames.some((f) => painting[f.id]);
+          const statusLabel =
+            emptyCount === 0
+              ? `${totalCount} shot${totalCount === 1 ? "" : "s"}, every shot framed`
+              : emptyCount === totalCount
+                ? `${totalCount} shot${totalCount === 1 ? "" : "s"}, no frames yet`
+                : `${totalCount} shots, ${emptyCount} without a frame`;
+
           return (
-            <div key={f.id} className="page overflow-hidden rounded-md border flex flex-col justify-between">
-              <div>
-                <div className="relative flex aspect-[3/2] items-center justify-center bg-muted">
-                  {f.image_url ? (
-                    <img
-                      src={f.image_url}
-                      alt={f.heading}
-                      className={`h-full w-full object-cover ${painting[f.id] ? "blur-sm" : ""}`}
-                    />
-                  ) : (
+            <section
+              key={group.key}
+              id={`scene-group-${group.key}`}
+              className="space-y-4 scroll-mt-20"
+            >
+              {/* Scene Group Header */}
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b pb-2.5">
+                <div className="flex items-center gap-3">
+                  <h3 className="font-display text-lg font-semibold text-foreground">
+                    {group.sceneNumber ? `Sc ${group.sceneNumber}` : `Sc ${groupIdx + 1}`} — {group.title}
+                  </h3>
+                  <span
+                    className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium border ${
+                      emptyCount === 0
+                        ? "bg-emerald-500/10 text-emerald-600 border-emerald-500/25"
+                        : "bg-muted text-muted-foreground border-border"
+                    }`}
+                  >
+                    {statusLabel}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {emptyCount > 0 && (
                     <Button
                       size="sm"
                       variant="outline"
-                      disabled={painting[f.id]}
-                      onClick={() => paint(f)}
+                      disabled={isGroupDrawing}
+                      onClick={() => drawEmptyFrames(group.frames)}
+                      className="h-7 text-xs gap-1.5 border-sepia/30 hover:bg-sepia/10"
                     >
-                      {painting[f.id] ? "Painting…" : "Illustrate"}
+                      <Pencil className="h-3 w-3 text-sepia" />
+                      {isGroupDrawing
+                        ? "Drawing…"
+                        : `Draw ${emptyCount} empty frame${emptyCount === 1 ? "" : "s"}`}
                     </Button>
                   )}
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() =>
+                      setAddShotTarget({
+                        sceneNumber: group.sceneNumber ?? groupIdx + 1,
+                        sceneTitle: group.title,
+                        heading: group.heading,
+                      })
+                    }
+                    className="h-7 text-xs gap-1"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add shot
+                  </Button>
+                </div>
+              </div>
 
-                  {/* Weather / Lighting badge */}
-                  {(() => {
-                    const cat = getFrameLightingCategory(f);
+              {viewMode === "list" ? (
+                <div className="divide-y rounded-md border bg-card">
+                  {group.frames.map((f, i) => {
+                    const shotCode = formatShotCode(f, i);
+                    const metaBits = [
+                      getShortFramingCode(f.framing),
+                      getShortMovementCode(f.movement),
+                      f.focal_length,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
                     return (
-                      <div className="absolute top-2 right-2 bg-background/85 backdrop-blur px-2 py-0.5 rounded text-[11px] font-medium flex items-center gap-1 border shadow-xs">
-                        {cat === "night" && <Moon className="h-3 w-3 text-indigo-400" />}
-                        {cat === "rainy" && <CloudRain className="h-3 w-3 text-blue-400" />}
-                        {cat === "cloudy" && <Cloud className="h-3 w-3 text-slate-400" />}
-                        {cat === "day" && <Sun className="h-3 w-3 text-amber-500" />}
-                        {cat === "golden_hour" && <Sun className="h-3 w-3 text-orange-400" />}
-                        {cat === "interior" && <Layers className="h-3 w-3 text-emerald-500" />}
-                        <span className="capitalize">{cat.replace("_", " ")}</span>
+                      <div
+                        key={f.id}
+                        className="flex flex-wrap sm:flex-nowrap items-center gap-4 p-3 hover:bg-muted/30 transition-colors"
+                      >
+                        <div className="w-28 shrink-0 aspect-[16/9] rounded border bg-muted overflow-hidden flex items-center justify-center">
+                          {f.image_url ? (
+                            <img
+                              src={f.image_url}
+                              alt={f.heading}
+                              className={`h-full w-full object-cover ${painting[f.id] ? "blur-sm" : ""}`}
+                            />
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={painting[f.id]}
+                              onClick={() => paint(f)}
+                              className="h-6 px-2 text-[11px]"
+                            >
+                              {painting[f.id] ? "Waiting…" : "Generate"}
+                            </Button>
+                          )}
+                        </div>
+                        <div className="flex-1 min-w-0 space-y-1">
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-xs font-bold text-sepia">{shotCode}</span>
+                            {metaBits && (
+                              <span className="font-mono text-[11px] text-muted-foreground">
+                                {metaBits}
+                              </span>
+                            )}
+                          </div>
+                          <p className="font-serif text-sm text-foreground/90 line-clamp-2">
+                            {f.description}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {f.image_url && (
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={painting[f.id]}
+                              onClick={() => paint(f)}
+                              className="h-7 text-xs"
+                            >
+                              {painting[f.id] ? "Waiting…" : "Redraw"}
+                            </Button>
+                          )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => deleteFrame(f.id)}
+                            className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
+                            title="Delete shot"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </Button>
+                        </div>
                       </div>
                     );
-                  })()}
+                  })}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAddShotTarget({
+                        sceneNumber: group.sceneNumber ?? groupIdx + 1,
+                        sceneTitle: group.title,
+                        heading: group.heading,
+                      })
+                    }
+                    className="w-full py-2.5 text-xs text-muted-foreground hover:text-foreground hover:bg-muted/30 flex items-center justify-center gap-1.5 transition-colors"
+                  >
+                    <Plus className="h-3.5 w-3.5" /> Add shot
+                  </button>
                 </div>
+              ) : (
+                <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
+                  {group.frames.map((f, i) => {
+                    const isEditing = editingFrameId === f.id;
+                    const shotCode = formatShotCode(f, i);
+                    const metaBits = [
+                      getShortFramingCode(f.framing),
+                      getShortMovementCode(f.movement),
+                      f.focal_length,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ");
+                    return (
+                      <div key={f.id} className="page overflow-hidden rounded-md border flex flex-col justify-between">
+                        <div>
+                          <div className="relative flex aspect-[16/10] items-center justify-center bg-muted/60 border-b">
+                            {f.image_url ? (
+                              <img
+                                src={f.image_url}
+                                alt={f.heading}
+                                className={`h-full w-full object-cover ${painting[f.id] ? "blur-sm" : ""}`}
+                              />
+                            ) : (
+                              <div className="flex flex-col items-center gap-2 p-4 text-center">
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={painting[f.id]}
+                                  onClick={() => paint(f)}
+                                  className="gap-1.5"
+                                >
+                                  <Sparkles className="h-3.5 w-3.5 text-sepia" />
+                                  {painting[f.id] ? "Waiting…" : "Generate"}
+                                </Button>
+                              </div>
+                            )}
 
-                <div className="p-4 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <p className="font-mono text-xs font-semibold text-sepia">
-                      Shot {i + 1}: {f.heading}
-                    </p>
-                    <button
-                      type="button"
-                      onClick={() => setEditingFrameId(isEditing ? null : f.id)}
-                      className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1 shrink-0"
-                    >
-                      {isEditing ? <Check className="h-3.5 w-3.5 text-green-600" /> : <Edit2 className="h-3.5 w-3.5" />}
-                    </button>
-                  </div>
+                            {/* Weather / Lighting badge */}
+                            {(() => {
+                              const cat = getFrameLightingCategory(f);
+                              return (
+                                <div className="absolute top-2 right-2 bg-background/85 backdrop-blur px-2 py-0.5 rounded text-[11px] font-medium flex items-center gap-1 border shadow-xs">
+                                  {cat === "night" && <Moon className="h-3 w-3 text-indigo-400" />}
+                                  {cat === "rainy" && <CloudRain className="h-3 w-3 text-blue-400" />}
+                                  {cat === "cloudy" && <Cloud className="h-3 w-3 text-slate-400" />}
+                                  {cat === "day" && <Sun className="h-3 w-3 text-amber-500" />}
+                                  {cat === "golden_hour" && <Sun className="h-3 w-3 text-orange-400" />}
+                                  {cat === "interior" && <Layers className="h-3 w-3 text-emerald-500" />}
+                                  <span className="capitalize">{cat.replace("_", " ")}</span>
+                                </div>
+                              );
+                            })()}
+                          </div>
+
+                          <div className="p-4 space-y-3">
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="space-y-0.5">
+                                <p className="font-mono text-xs font-semibold text-sepia">
+                                  {shotCode} {metaBits && <span className="text-muted-foreground font-normal">· {metaBits}</span>}
+                                </p>
+                                <p className="text-[11px] text-muted-foreground line-clamp-1">{f.heading}</p>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingFrameId(isEditing ? null : f.id)}
+                                  className="text-xs text-muted-foreground hover:text-foreground flex items-center gap-1"
+                                  title="Edit shot metadata"
+                                >
+                                  {isEditing ? <Check className="h-3.5 w-3.5 text-green-600" /> : <Edit2 className="h-3.5 w-3.5" />}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteFrame(f.id)}
+                                  className="text-xs text-muted-foreground hover:text-destructive"
+                                  title="Delete shot"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
 
                   <p className="font-serif text-sm text-foreground/90">{f.description}</p>
 
@@ -1059,14 +1426,107 @@ export function BoardTab({ story }: { story: Story }) {
                     disabled={painting[f.id]}
                     onClick={() => paint(f)}
                   >
-                    Redraw illustration
+                    {painting[f.id] ? "Waiting…" : "Redraw illustration"}
                   </button>
                 </div>
               )}
             </div>
           );
         })}
+
+                  {/* Dashed + Add shot card */}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setAddShotTarget({
+                        sceneNumber: group.sceneNumber ?? groupIdx + 1,
+                        sceneTitle: group.title,
+                        heading: group.heading,
+                      })
+                    }
+                    className="min-h-[240px] rounded-md border-2 border-dashed border-border/70 hover:border-sepia/50 hover:bg-sepia/5 flex flex-col items-center justify-center gap-2 text-xs text-muted-foreground hover:text-foreground transition-colors"
+                  >
+                    <Plus className="h-5 w-5" />
+                    <span>Add shot</span>
+                  </button>
+                </div>
+              )}
+            </section>
+          );
+        })}
       </div>
+
+      {/* Add Shot Dialog */}
+      <Dialog open={!!addShotTarget} onOpenChange={(open) => !open && setAddShotTarget(null)}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="font-display">Add Shot to {addShotTarget?.sceneTitle}</DialogTitle>
+            <DialogDescription>
+              Describe the visual action for this shot. You can generate a storyboard frame right after.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-3 py-2">
+            <div className="space-y-1">
+              <label className="text-xs font-medium">Shot Action / Description</label>
+              <Textarea
+                value={newShotDesc}
+                onChange={(e) => setNewShotDesc(e.target.value)}
+                placeholder="e.g. Crow turns the radio off. Silence, except for a woodpecker."
+                rows={3}
+              />
+            </div>
+            <div className="grid grid-cols-3 gap-2">
+              <div className="space-y-1">
+                <label className="text-[11px] text-muted-foreground">Framing</label>
+                <Select value={newShotFraming} onValueChange={setNewShotFraming}>
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {FRAMING_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {getShortFramingCode(opt.value)}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-muted-foreground">Camera</label>
+                <Select value={newShotMovement} onValueChange={setNewShotMovement}>
+                  <SelectTrigger className="h-8 text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {CAMERA_MOVEMENT_OPTIONS.map((opt) => (
+                      <SelectItem key={opt.value} value={opt.value}>
+                        {getShortMovementCode(opt.value) || opt.value}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1">
+                <label className="text-[11px] text-muted-foreground">Lens</label>
+                <Input
+                  value={newShotFocal}
+                  onChange={(e) => setNewShotFocal(e.target.value)}
+                  placeholder="35mm"
+                  className="h-8 text-xs font-mono"
+                />
+              </div>
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setAddShotTarget(null)}>
+              Cancel
+            </Button>
+            <Button disabled={addingShot} onClick={handleAddShotSubmit}>
+              {addingShot ? "Adding…" : "Add Shot"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* Real-World Location Scout Dialog for Board */}
       <Dialog open={scoutDialogOpen} onOpenChange={setScoutDialogOpen}>

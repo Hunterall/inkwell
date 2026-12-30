@@ -1,6 +1,9 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { useServerFn } from "@tanstack/react-start";
 import { toast } from "sonner";
-import { Clapperboard, Download, FileText, Wand2 } from "lucide-react";
+import { Clapperboard, Columns2, Download, FileText, Pencil, Plus, Sparkles, Wand2 } from "lucide-react";
+import { addDoc, collection, doc, serverTimestamp, updateDoc } from "firebase/firestore";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
@@ -15,8 +18,20 @@ import {
 } from "@/components/ui/dialog";
 import { streamWrite } from "@/lib/ai/stream-client";
 import { formatScreenplay, exportScreenplayPdf } from "@/lib/screenplay";
-import { auth } from "@/integrations/firebase/client";
-import { bibleToText, useBible, useChapters } from "./data";
+import { auth, db } from "@/integrations/firebase/client";
+import { generateFrameImage } from "@/lib/frames.functions";
+import { getAiSettings } from "@/lib/settings";
+import {
+  bibleToText,
+  extractScriptScenes,
+  formatShotCode,
+  getShortFramingCode,
+  getShortMovementCode,
+  useBible,
+  useChapters,
+  useFrames,
+  type Frame,
+} from "./data";
 import type { Story } from "@/routes/_authenticated/stories_.$id";
 
 export function ScriptTab({
@@ -26,12 +41,25 @@ export function ScriptTab({
   story: Story;
   update: (p: Partial<Story>) => void;
 }) {
+  const qc = useQueryClient();
+  const genImage = useServerFn(generateFrameImage);
   const { data: chapters = [] } = useChapters(story.id);
   const { data: bible = [] } = useBible(story.id);
+  const { data: frames = [] } = useFrames(story.id);
   const [busy, setBusy] = useState(false);
   const [progressMsg, setProgressMsg] = useState<string | null>(null);
   const [selectedChapterId, setSelectedChapterId] = useState<string>("all");
   const [exportModalOpen, setExportModalOpen] = useState(false);
+  const [workspaceMode, setWorkspaceMode] = useState<"editor" | "split">("editor");
+  const [activeSceneIndex, setActiveSceneIndex] = useState<number>(1);
+  const [selectionPopover, setSelectionPopover] = useState<{
+    text: string;
+    top: number;
+    left: number;
+  } | null>(null);
+  const [creatingShot, setCreatingShot] = useState(false);
+  const [drawingShot, setDrawingShot] = useState<Record<string, boolean>>({});
+  const scriptPaneRef = useRef<HTMLDivElement | null>(null);
 
   // PDF Export dialog state
   const [pdfTitle, setPdfTitle] = useState(story.title || "Untitled Screenplay");
@@ -43,6 +71,135 @@ export function ScriptTab({
   const scenes = (story.script || "")
     .split("\n")
     .filter((l) => /^(INT\.|EXT\.|INT\/EXT|EXT\/INT|I\/E\.)/i.test(l.trim()));
+
+  const parsedScenes = extractScriptScenes(story.script || "");
+  const activeScene =
+    parsedScenes.find((s) => s.index === activeSceneIndex) ||
+    parsedScenes[0] || {
+      index: 1,
+      heading: "SCENE 1",
+      shortTitle: "Scene 1",
+      text: story.script || "",
+    };
+
+  const sceneShots = frames.filter((f) => {
+    if (typeof f.scene_number === "number") return f.scene_number === activeScene.index;
+    return (
+      f.scene_title?.toLowerCase() === activeScene.shortTitle.toLowerCase() ||
+      f.heading?.toLowerCase() === activeScene.heading.toLowerCase()
+    );
+  });
+
+  const nextShotNumber =
+    sceneShots.reduce((max, f) => Math.max(max, f.shot_number ?? 0), 0) + 1 ||
+    sceneShots.length + 1;
+
+  function handleScriptSelection() {
+    const sel = window.getSelection();
+    const text = sel?.toString().trim() || "";
+    if (!text || text.length < 3 || !sel?.rangeCount || !scriptPaneRef.current) {
+      setSelectionPopover(null);
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    const containerRect = scriptPaneRef.current.getBoundingClientRect();
+    setSelectionPopover({
+      text,
+      top: rect.bottom - containerRect.top + 8,
+      left: Math.max(12, Math.min(rect.left - containerRect.left, containerRect.width - 210)),
+    });
+  }
+
+  async function makeShotFromSelection(snippetText: string) {
+    if (!snippetText.trim()) return;
+    setCreatingShot(true);
+    try {
+      const uid = auth.currentUser?.uid || "";
+      await addDoc(collection(db, "frames"), {
+        userId: uid,
+        storyId: story.id,
+        position: frames.length,
+        heading: activeScene.heading,
+        scene_title: activeScene.shortTitle,
+        scene_number: activeScene.index,
+        shot_number: nextShotNumber,
+        description: snippetText.trim(),
+        script_snippet: snippetText.trim(),
+        image_url: null,
+        lighting: /NIGHT/i.test(activeScene.heading) ? "night" : "day",
+        framing: "Medium Shot (MS)",
+        movement: "Static",
+        focal_length: "35mm",
+        camera_angle: "Eye-Level",
+        createdAt: serverTimestamp(),
+      });
+      qc.invalidateQueries({ queryKey: ["frames", story.id] });
+      toast.success(`Created shot ${activeScene.index}.${nextShotNumber}!`);
+      setSelectionPopover(null);
+      window.getSelection()?.removeAllRanges();
+    } catch (e) {
+      toast.error((e as Error).message || "Failed to create shot");
+    } finally {
+      setCreatingShot(false);
+    }
+  }
+
+  async function drawShotSketch(f: Frame) {
+    setDrawingShot((p) => ({ ...p, [f.id]: true }));
+    try {
+      const aiSettings = getAiSettings();
+      const res = await genImage({
+        data: {
+          frameId: f.id,
+          heading: f.heading,
+          description: f.description,
+          style: `${story.genre} ${story.style}`.trim(),
+          provider: aiSettings.imageProvider,
+          sketchMode: true,
+          ...(f.framing ? { framing: f.framing } : {}),
+          ...(f.movement ? { movement: f.movement } : {}),
+          ...(f.focal_length ? { focalLength: f.focal_length } : {}),
+          ...(aiSettings.imagePollinationsApiKey ? { pollinationsApiKey: aiSettings.imagePollinationsApiKey } : {}),
+          ...(aiSettings.imagePollinationsModel ? { pollinationsModel: aiSettings.imagePollinationsModel } : {}),
+          ...(aiSettings.imageCloudflareAccountId ? { cloudflareAccountId: aiSettings.imageCloudflareAccountId } : {}),
+          ...(aiSettings.imageCloudflareApiToken ? { cloudflareApiToken: aiSettings.imageCloudflareApiToken } : {}),
+          ...(aiSettings.imageCloudflareModel ? { cloudflareModel: aiSettings.imageCloudflareModel } : {}),
+        },
+      });
+      if (res?.image_url) {
+        await updateDoc(doc(db, "frames", f.id), { image_url: res.image_url });
+        qc.invalidateQueries({ queryKey: ["frames", story.id] });
+      }
+    } catch (e) {
+      toast.error((e as Error).message || "Failed to draw frame");
+    } finally {
+      setDrawingShot((p) => ({ ...p, [f.id]: false }));
+    }
+  }
+
+  function renderHighlightedScript(text: string) {
+    const snippets = sceneShots
+      .map((s) => s.script_snippet?.trim())
+      .filter((s): s is string => Boolean(s && s.length >= 3));
+    if (!snippets.length) return text;
+
+    const escaped = snippets.map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+    const re = new RegExp(`(${escaped.join("|")})`, "g");
+    const parts = text.split(re);
+    return parts.map((part, idx) =>
+      snippets.some((s) => s === part) ? (
+        <mark
+          key={idx}
+          className="bg-amber-200/50 dark:bg-amber-500/25 text-inherit rounded px-0.5 border-b border-sepia/50"
+        >
+          {part}
+        </mark>
+      ) : (
+        <span key={idx}>{part}</span>
+      ),
+    );
+  }
 
   async function convertSingle(textToConvert: string, bibleText: string): Promise<string> {
     let result = "";
@@ -173,15 +330,195 @@ export function ScriptTab({
   }
 
   return (
-    <div className="grid gap-6 lg:grid-cols-[1fr_300px]">
-      <div className="page rounded-md p-8">
-        <Textarea
-          value={story.script}
-          onChange={(e) => update({ script: e.target.value })}
-          placeholder="Your screenplay will appear here."
-          className="screenplay min-h-[70vh] resize-none border-none bg-transparent p-0 shadow-none focus-visible:ring-0 leading-relaxed"
-        />
+    <div className="space-y-4">
+      {/* Mode Switcher Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex rounded-md border bg-background p-0.5 text-xs">
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode("editor")}
+            className={`px-3 py-1.5 rounded-sm flex items-center gap-1.5 transition-colors ${
+              workspaceMode === "editor"
+                ? "bg-muted text-foreground font-medium"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <FileText className="h-3.5 w-3.5" /> Script Editor
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceMode("split")}
+            className={`px-3 py-1.5 rounded-sm flex items-center gap-1.5 transition-colors ${
+              workspaceMode === "split"
+                ? "bg-sepia text-white font-medium"
+                : "text-muted-foreground hover:text-foreground"
+            }`}
+          >
+            <Columns2 className="h-3.5 w-3.5" /> Split: Script & Shots
+          </button>
+        </div>
+
+        {workspaceMode === "split" && parsedScenes.length > 0 && (
+          <div className="flex items-center gap-2">
+            <span className="text-xs text-muted-foreground">Scene:</span>
+            <select
+              value={activeScene.index}
+              onChange={(e) => {
+                setActiveSceneIndex(Number(e.target.value));
+                setSelectionPopover(null);
+              }}
+              className="text-xs bg-background border border-border rounded-md px-2.5 py-1.5 focus:outline-none focus:ring-1 focus:ring-ring"
+            >
+              {parsedScenes.map((s) => (
+                <option key={s.index} value={s.index}>
+                  Sc {s.index} — {s.shortTitle}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
       </div>
+
+      {workspaceMode === "split" ? (
+        <div className="grid gap-6 lg:grid-cols-[380px_1fr]">
+          {/* Left Pane: Scene Shot List */}
+          <div className="rounded-lg border bg-card p-4 space-y-3 h-fit lg:sticky lg:top-20">
+            <div className="flex items-center justify-between border-b pb-2.5">
+              <div>
+                <h3 className="font-display text-sm font-semibold">
+                  Sc {activeScene.index} — {activeScene.shortTitle}
+                </h3>
+                <p className="text-[11px] text-muted-foreground">
+                  {sceneShots.length} shot{sceneShots.length === 1 ? "" : "s"}
+                  {sceneShots.length > 0 &&
+                    ` · ${sceneShots.filter((s) => !s.image_url).length} without a frame`}
+                </p>
+              </div>
+              {sceneShots.some((s) => !s.image_url) && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() =>
+                    Promise.allSettled(
+                      sceneShots.filter((s) => !s.image_url).map((s) => drawShotSketch(s)),
+                    )
+                  }
+                  className="h-7 text-[11px] gap-1 border-sepia/30"
+                >
+                  <Pencil className="h-3 w-3 text-sepia" />
+                  Draw {sceneShots.filter((s) => !s.image_url).length}
+                </Button>
+              )}
+            </div>
+
+            {sceneShots.length === 0 ? (
+              <p className="text-xs text-muted-foreground py-4 text-center">
+                Highlight any action line in the script on the right and click{" "}
+                <strong>+ Make a shot</strong> to build this scene’s shot list.
+              </p>
+            ) : (
+              <div className="space-y-2.5 max-h-[65vh] overflow-y-auto pr-1">
+                {sceneShots.map((f, idx) => {
+                  const code = formatShotCode(f, idx);
+                  const meta = [
+                    getShortFramingCode(f.framing),
+                    getShortMovementCode(f.movement),
+                    f.focal_length,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ");
+                  return (
+                    <div
+                      key={f.id}
+                      className="rounded-md border bg-background p-2.5 space-y-2 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-sepia">
+                          {code} <span className="text-muted-foreground font-normal">· {meta}</span>
+                        </span>
+                        {!f.image_url && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={drawingShot[f.id]}
+                            onClick={() => drawShotSketch(f)}
+                            className="h-6 px-2 text-[11px]"
+                          >
+                            {drawingShot[f.id] ? "Waiting…" : "Generate"}
+                          </Button>
+                        )}
+                      </div>
+                      {f.image_url && (
+                        <img
+                          src={f.image_url}
+                          alt={f.description}
+                          className="w-full aspect-[16/9] object-cover rounded border"
+                        />
+                      )}
+                      <p className="font-serif text-xs text-foreground/90">{f.description}</p>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <Button
+              size="sm"
+              variant="outline"
+              className="w-full border-dashed text-xs gap-1.5"
+              onClick={() => makeShotFromSelection(`Shot ${activeScene.index}.${nextShotNumber} in ${activeScene.shortTitle}`)}
+              disabled={creatingShot}
+            >
+              <Plus className="h-3.5 w-3.5" /> Add shot
+            </Button>
+          </div>
+
+          {/* Right Pane: Interactive Screenplay with + Make a shot Popover */}
+          <div
+            ref={scriptPaneRef}
+            onMouseUp={handleScriptSelection}
+            className="page relative rounded-md p-8 min-h-[70vh]"
+          >
+            <p className="text-[11px] font-sans text-muted-foreground mb-4 flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-sepia" />
+              Highlight any action line below to turn it into a shot.
+            </p>
+            <div className="screenplay whitespace-pre-wrap leading-relaxed select-text">
+              {activeScene.text ? renderHighlightedScript(activeScene.text) : "Your screenplay will appear here."}
+            </div>
+
+            {selectionPopover && (
+              <div
+                style={{ top: selectionPopover.top, left: selectionPopover.left }}
+                className="absolute z-30 flex items-center gap-2 rounded-lg bg-zinc-900 text-white px-3 py-1.5 shadow-lg border border-zinc-700"
+              >
+                <button
+                  type="button"
+                  disabled={creatingShot}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => makeShotFromSelection(selectionPopover.text)}
+                  className="flex items-center gap-1.5 text-xs font-medium hover:text-amber-300 transition-colors"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {creatingShot ? "Adding…" : "Make a shot"}
+                </button>
+                <span className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[11px] text-zinc-300">
+                  {activeScene.index}.{nextShotNumber}
+                </span>
+              </div>
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="grid gap-6 lg:grid-cols-[1fr_300px]">
+          <div className="page rounded-md p-8">
+            <Textarea
+              value={story.script}
+              onChange={(e) => update({ script: e.target.value })}
+              placeholder="Your screenplay will appear here."
+              className="screenplay min-h-[70vh] resize-none border-none bg-transparent p-0 shadow-none focus-visible:ring-0 leading-relaxed"
+            />
+          </div>
 
       <aside className="space-y-4">
         <div className="rounded-lg border border-sepia/20 bg-card p-4 space-y-3">
@@ -280,6 +617,8 @@ export function ScriptTab({
           </ol>
         </div>
       </aside>
+        </div>
+      )}
 
       {/* Screenplay PDF Export Dialog */}
       <Dialog open={exportModalOpen} onOpenChange={setExportModalOpen}>

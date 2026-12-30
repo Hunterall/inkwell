@@ -1,4 +1,5 @@
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
+import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -17,6 +18,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { auth } from "@/integrations/firebase/client";
+import { generateFrameImage } from "@/lib/frames.functions";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -71,9 +73,16 @@ function SettingsPage() {
   } | null>(null);
 
   // Image generation state
+  const genImage = useServerFn(generateFrameImage);
   const [showImageKeys, setShowImageKeys] = useState(true);
   const [showPollinationsKey, setShowPollinationsKey] = useState(false);
   const [showCloudflareToken, setShowCloudflareToken] = useState(false);
+  const [testingImage, setTestingImage] = useState(false);
+  const [imageTestResult, setImageTestResult] = useState<{
+    valid: boolean;
+    imageUrl?: string;
+    error?: string;
+  } | null>(null);
 
   useEffect(() => {
     if (!uid) return;
@@ -114,6 +123,51 @@ function SettingsPage() {
       toast.error((e as Error).message);
     } finally {
       setTesting(false);
+    }
+  }
+
+  async function handleTestImageGeneration() {
+    setTestingImage(true);
+    setImageTestResult(null);
+    try {
+      const res = await genImage({
+        data: {
+          frameId: "settings-test",
+          heading: "EXT. FOREST CLEARING - DAY",
+          description: "A detective stands beside an open car door in a misty pine forest.",
+          style: "noir",
+          sketchMode: true,
+          provider: settings.imageProvider,
+          ...(settings.imagePollinationsApiKey?.trim()
+            ? { pollinationsApiKey: settings.imagePollinationsApiKey.trim() }
+            : {}),
+          ...(settings.imagePollinationsModel?.trim()
+            ? { pollinationsModel: settings.imagePollinationsModel.trim() }
+            : {}),
+          ...(settings.imageCloudflareAccountId?.trim()
+            ? { cloudflareAccountId: settings.imageCloudflareAccountId.trim() }
+            : {}),
+          ...(settings.imageCloudflareApiToken?.trim()
+            ? { cloudflareApiToken: settings.imageCloudflareApiToken.trim() }
+            : {}),
+          ...(settings.imageCloudflareModel?.trim()
+            ? { cloudflareModel: settings.imageCloudflareModel.trim() }
+            : {}),
+        },
+      });
+      if (res?.image_url) {
+        setImageTestResult({ valid: true, imageUrl: res.image_url });
+        toast.success(`Image generated via ${settings.imageProvider}!`);
+      } else {
+        setImageTestResult({ valid: false, error: "No image returned by provider." });
+        toast.error("No image returned by provider.");
+      }
+    } catch (e) {
+      const msg = (e as Error).message || "Image generation test failed.";
+      setImageTestResult({ valid: false, error: msg });
+      toast.error(msg);
+    } finally {
+      setTestingImage(false);
     }
   }
 
@@ -478,18 +532,25 @@ function SettingsPage() {
                 </div>
 
                 {/* Pollinations AI URL Generator */}
-                <div className="border rounded-md p-4 space-y-3 bg-background/50">
+                <div
+                  onClick={() => setSettings({ ...settings, imageProvider: "pollinations" })}
+                  className={`border rounded-md p-4 space-y-3 transition-all cursor-pointer ${
+                    settings.imageProvider === "pollinations"
+                      ? "border-primary bg-primary/5 ring-1 ring-primary/30"
+                      : "bg-background/50 hover:border-sepia/40"
+                  }`}
+                >
                   <div className="flex items-center justify-between">
                     <div>
                       <span className="font-semibold">Pollinations AI URL Generator</span>
                       <p className="text-xs text-muted-foreground">
-                        Instant URL-based image generation. Free tier available with no mandatory API key, or enter your secret/publishable key for priority.
+                        Instant URL-based image generation. Enter your API key from enter.pollinations.ai if the free tier rate-limits or requires auth.
                       </p>
                     </div>
                     <span className={`text-xs px-2 py-0.5 rounded-full ${
                       settings.imageProvider === "pollinations" ? "bg-primary text-primary-foreground" : "bg-muted"
                     }`}>
-                      {settings.imageProvider === "pollinations" ? "Active" : "Inactive"}
+                      {settings.imageProvider === "pollinations" ? "Active" : "Select"}
                     </span>
                   </div>
                   <div className="space-y-1">
@@ -555,7 +616,14 @@ function SettingsPage() {
                 </div>
 
                 {/* Cloudflare Workers AI */}
-                <div className="border rounded-md p-4 space-y-3 bg-background/50">
+                <div
+                  onClick={() => setSettings({ ...settings, imageProvider: "cloudflare" })}
+                  className={`border rounded-md p-4 space-y-3 transition-all cursor-pointer ${
+                    settings.imageProvider === "cloudflare"
+                      ? "border-primary bg-primary/5 ring-1 ring-primary/30"
+                      : "bg-background/50 hover:border-sepia/40"
+                  }`}
+                >
                   <div className="flex items-center justify-between">
                     <div>
                       <span className="font-semibold">Cloudflare Workers AI Image Generator</span>
@@ -566,7 +634,7 @@ function SettingsPage() {
                     <span className={`text-xs px-2 py-0.5 rounded-full ${
                       settings.imageProvider === "cloudflare" ? "bg-primary text-primary-foreground" : "bg-muted"
                     }`}>
-                      {settings.imageProvider === "cloudflare" ? "Active" : "Inactive"}
+                      {settings.imageProvider === "cloudflare" ? "Active" : "Select"}
                     </span>
                   </div>
                   <div className="space-y-1">
@@ -642,6 +710,45 @@ function SettingsPage() {
                       />
                     </div>
                   </div>
+                </div>
+
+                {/* Test Image Generation */}
+                <div className="pt-2 space-y-3 border-t border-border">
+                  <div className="flex flex-wrap items-center gap-3">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      disabled={testingImage}
+                      onClick={handleTestImageGeneration}
+                    >
+                      <ImageIcon className="mr-1.5 h-4 w-4 text-sepia" />
+                      {testingImage
+                        ? `Testing ${settings.imageProvider}…`
+                        : `Test ${settings.imageProvider === "cloudflare" ? "Cloudflare" : "Pollinations"} Image Generation`}
+                    </Button>
+                    {imageTestResult?.valid && (
+                      <span className="inline-flex items-center text-xs text-green-700 bg-green-50 px-2.5 py-1 rounded border border-green-200">
+                        <CheckCircle2 className="mr-1.5 h-3.5 w-3.5 text-green-600" />
+                        Image generation works! Remember to click Save Settings below.
+                      </span>
+                    )}
+                    {imageTestResult && !imageTestResult.valid && (
+                      <span className="inline-flex items-center text-xs text-destructive bg-destructive/10 px-2.5 py-1 rounded border border-destructive/20">
+                        <XCircle className="mr-1.5 h-3.5 w-3.5 shrink-0" />
+                        {imageTestResult.error}
+                      </span>
+                    )}
+                  </div>
+                  {imageTestResult?.valid && imageTestResult.imageUrl && (
+                    <div className="max-w-xs rounded-md overflow-hidden border bg-muted">
+                      <img
+                        src={imageTestResult.imageUrl}
+                        alt="Test storyboard sketch"
+                        className="w-full aspect-[16/9] object-cover"
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             )}
